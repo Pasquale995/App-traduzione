@@ -30,8 +30,17 @@ const COMMON = new Set(('room rush push wish fish dish bash cash wash pant bring
   'flesh fresh fang hang gang sang ding ring').split(' '));
 
 const TWO_LETTER = new Set('of to in is it on be as at by we he or an my do if me up so no go us am oh'.split(' '));
+/**
+ * Parole brevi che il lettore attacca spesso alla vicina ("FORA", "LIKEA", "ISINGOOD", "IDON'T").
+ * Una parola sconosciuta si spezza solo se dentro c'è almeno una di queste: così "HANEDA" o "ESPERION"
+ * (nomi) restano interi invece di diventare "HANED A" o "ESPER ION".
+ */
+const GLUE = new Set(('a i an the and or but of to in on at by for is it as be we he me my so no do if up us am oh ' +
+  'are was his her its our you your not too all this that what with from also just yet still then than ' +
+  "don can won isn didn doesn wasn couldn wouldn shouldn aren haven hadn weren ain").split(' '));
+const COMMON_RANK = 6000; // le altre parti devono essere parole comuni
 const CJK = /[぀-ヿ㐀-䶿一-鿿ｦ-ﾟ]/;
-const MAX_RANK_FIX = 8000;
+const MAX_RANK_FIX = 4000;
 const MAX_RANK_SEGMENT = 15000;
 
 /** Parole inglesi in ordine di frequenza: parola -> posizione. */
@@ -49,16 +58,22 @@ export function clean(raw) {
   if (isJapanese(raw)) return raw.trim();
   let t = raw.replace(/\|/g, 'I').replace(/[’‘]/g, "'")
     .replace(/[^A-Za-z0-9 .,!?'"\-…:;()]/g, ' ');
+  t = t.replace(/\?[lLI1](?=\s|$)/g, '?!'); // "ASHITO?L": il "!" letto come una L
   // Il lettore a volte attacca la punteggiatura e i numeri alle parole: "CENTER,SO", "FOR4DAYS".
   t = t.replace(/(\.\.\.|…|[,!?;:])(?=[A-Za-z])/g, '$1 ')
+    // "TOKYO.IT", "MATCH.WE": il punto tra due parole vuole lo spazio (le sigle "U.S." restano).
+    .replace(/([A-Za-z]{2,})\.(?=[A-Za-z]{2,})/g, '$1. ')
     .replace(/([A-Za-z]{2,})(\d+)(?=[A-Za-z]{2,}|\b)/g, '$1 $2')
     .replace(/(\d)([A-Za-z]{2,})/g, '$1 $2');
   t = fixDigits(t);
+  t = splitContractions(t);
   t = t.replace(/([A-Za-z])\1+[lI1]+(?=[!?.]*(\s|$))/g, (_, c) => c + c + '!');
   t = t.replace(/!+[lI1]+(?=\s|$)/g, '!!');
   t = t.replace(/([A-Za-z])\1{2,}/g, '$1');
   t = t.replace(/([AaIiUuYyHhWw])\1(?=[!?.,]*(\s|$))/g, '$1');
-  t = t.replace(/([!?])[!?]+/g, '$1$1').replace(/\s+/g, ' ').trim();
+  // "?!" resta "?!"; "!!!!" diventa "!!".
+  t = t.replace(/[!?]{2,}/g, m => (m.includes('?') && m.includes('!') ? '?!' : m.slice(0, 2))).replace(/\s+/g, ' ').trim();
+
   t = fixWords(t);
   return sound(t) ?? t;
 }
@@ -73,6 +88,15 @@ function fixDigits(t) {
   });
 }
 
+/** "ISN'TA" -> "ISN'T A", "I'MALSO" -> "I'M ALSO", "THAT'SSIX" -> "THAT'S SIX". */
+function splitContractions(t) {
+  if (!words.size) return t;
+  return t.replace(/([A-Za-z]'(?:t|s|m|ll|re|ve|d))([A-Za-z]+)/gi, (all, head, rest) => {
+    const r = rest.toLowerCase();
+    return GLUE.has(r) || (words.get(r) ?? Infinity) < COMMON_RANK ? head + ' ' + rest : all;
+  });
+}
+
 function fixWords(text) {
   if (!words.size) return text;
   const re = /[A-Za-z]+/g;
@@ -81,7 +105,8 @@ function fixWords(text) {
   tokens.forEach((m, idx) => {
     out += text.slice(last, m.index);
     const end = m.index + m[0].length;
-    const isLast = idx === tokens.length - 1 && !/[A-Za-z0-9]/.test(text.slice(end));
+    // "!!" letto come "il"/"ll" solo in fondo e senza punteggiatura dopo ("JURI." è un nome, non "JURY!!").
+    const isLast = idx === tokens.length - 1 && !/[A-Za-z0-9.,?!]/.test(text.slice(end));
     out += fixWord(m[0], isLast);
     last = end;
   });
@@ -102,14 +127,15 @@ function rank(w) {
 
 function fixWord(token, atEnd) {
   const low = token.toLowerCase();
-  if (low.length < 4 || rank(low) !== undefined) return token;
+  if (low.length < 3 || rank(low) !== undefined || GLUE.has(low)) return token; // "AIN'T" non è "A IN'T"
+  if (low.length === 3) { const p = segment(low); return p ? styled(p.join(' '), token) : token; } // "INA" -> "IN A"
   const fixed = repair(low);
   if (fixed) return styled(fixed, token);
   if (atEnd) {
     for (let cut = 3; cut >= 1; cut--) {
       if (low.length - cut < 3) continue;
       const tail = low.slice(-cut);
-      if ([...tail].some(c => !'iel'.includes(c))) continue;
+      if ([...tail].some(c => !'il1'.includes(c))) continue;
       const base = low.slice(0, -cut);
       const f = rank(base) !== undefined ? base : repair(base);
       if (f) return styled(f, token) + '!!';
@@ -120,14 +146,14 @@ function fixWord(token, atEnd) {
 
 function repair(low) {
   // Le parole attaccate (manca lo spazio) sono il caso più comune con questo lettore.
-  if (low.length >= 6) {
-    const parts = segment(low);
-    if (parts) return parts.join(' ');
-  }
+  const parts = segment(low);
+  if (parts) return parts.join(' ');
+  // Una lettera tagliata sul bordo: solo se ne esce una parola comune, e mai una -s/-d in fondo
+  // (una parola giusta che manca dal dizionario, "INJURE", diventava "INJURED").
   let best = null, bestRank = MAX_RANK_FIX;
   for (let i = 0; i < 26; i++) {
     const c = String.fromCharCode(97 + i);
-    for (const cand of [c + low, low + c]) {
+    for (const cand of c === 's' || c === 'd' ? [c + low] : [c + low, low + c]) {
       const r = words.get(cand);
       if (r !== undefined && r < bestRank) { best = cand; bestRank = r; }
     }
@@ -155,7 +181,13 @@ function segment(s) {
   if (from[n] < 0) return null;
   const parts = [];
   for (let i = n; i > 0; i = from[i]) parts.unshift(s.slice(from[i], i));
-  return parts.length >= 2 && n / parts.length >= 2.4 && parts[parts.length - 1] !== 'i' ? parts : null;
+  if (parts.length < 2 || parts.length > 3) return null;
+  // Almeno una parolina "colla"; le altre parole comuni; con tre pezzi al massimo una parola "piena".
+  const full = parts.filter(p => !GLUE.has(p));
+  if (full.length === parts.length) return null;
+  if (full.some(p => (rank(p) ?? Infinity) >= COMMON_RANK)) return null;
+  if (parts.length === 3 && full.length > 1) return null; // "TENACITY" non è "TEN A CITY"
+  return parts;
 }
 
 function styled(fixed, original) {
@@ -254,6 +286,17 @@ function close(a, b) {
   return Math.max(a.lh, b.lh) <= 2.5 * lh && vGap < 0.9 * lh && hOverlap > 0.3 * narrow;
 }
 
+const HONORIFIC = /^(san|kun|chan|sama|senpai|sensei|dono|nii|nee)\b/i;
+
+/** La fine di una riga e l'inizio della dopo formano una parola che da sole non sono? */
+function joinsWord(s, line) {
+  if (!words.size) return false;
+  const a = (s.match(/[A-Za-z]+$/) || [''])[0].toLowerCase(), b = (line.match(/^[A-Za-z]+/) || [''])[0].toLowerCase();
+  if (a.length < 2 || b.length < 2) return false;
+  const whole = rank(a + b);
+  return rank(a) === undefined && whole !== undefined && (rank(b) ?? Infinity) > whole;
+}
+
 function joinLines(lines) {
   let s = '';
   for (const raw of lines) {
@@ -262,8 +305,12 @@ function joinLines(lines) {
     if (s && isJapanese(s.slice(-1)) && isJapanese(line[0])) {
       // in giapponese le righe si attaccano senza spazio
     } else if (s) {
-      if (s.length > 1 && s.endsWith('-') && /[A-Za-z]/.test(s[s.length - 2])) s = s.slice(0, -1);
-      else s += ' ';
+      if (s.length > 1 && s.endsWith('-') && /[A-Za-z]/.test(s[s.length - 2])) {
+        // "FUKUDA-" + "SAN": il trattino dei suffissi giapponesi resta.
+        if (!HONORIFIC.test(line)) s = s.slice(0, -1);
+      } else if (joinsWord(s, line)) {
+        // Il lettore ha perso il trattino: "REMEM" + "BERING".
+      } else s += ' ';
     }
     s += line;
   }
