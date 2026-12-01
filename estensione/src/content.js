@@ -71,7 +71,7 @@ function enqueue(img) {
   if (d && d.src === src) return;
   // Pagina cambiata nella stessa immagine (lettori manga): via subito le traduzioni vecchie.
   d?.layer?.querySelectorAll('.mercurio-riquadro').forEach(e => e.remove());
-  done.set(img, { src, layer: d?.layer, result: null });
+  done.set(img, { src, layer: d?.layer, result: null, tries: d && !d.src && d.tries ? d.tries : 0 });
   if (!queue.includes(img)) queue.push(img);
   pump();
 }
@@ -121,8 +121,13 @@ async function work() {
     }
     if (done.get(img) !== d) return; // l'immagine è cambiata nel frattempo
     if (res?.error) {
-      badge(layer, 'Mercurio: ' + res.error, true);
       d.src = null; // si potrà riprovare
+      // Spesso l'immagine non era ancora pronta: riprovo da solo un paio di volte prima di arrendermi.
+      d.tries = (d.tries || 0) + 1;
+      if (d.tries <= 2) {
+        badge(layer, `Mercurio: riprovo tra poco (${res.error})`, false);
+        setTimeout(() => { if (done.get(img) === d) enqueue(img); }, 3000 * d.tries);
+      } else badge(layer, 'Mercurio: ' + res.error, true);
       return;
     }
     d.result = res;
@@ -370,15 +375,35 @@ chrome.storage.onChanged.addListener((changes, area) => {
   else redrawAll();
 });
 
+/**
+ * Le tavole a volte arrivano tardi (caricamento pigro, sito lento): ricontrollo la pagina qualche volta
+ * prima di dire che non ce ne sono.
+ */
+const ATTESE = [2000, 5000, 8000];
+function cercaAncora(i, giri = 0) {
+  setTimeout(() => {
+    if (!on || document.querySelector('.mercurio-strato')) return;
+    scan();
+    document.querySelectorAll('img').forEach(img => {
+      if (!done.has(img)) { watcher.unobserve(img); watcher.observe(img); }
+    });
+    if (i + 1 < ATTESE.length) { cercaAncora(i + 1); return; }
+    // Immagini ancora in arrivo nella parte di pagina che stai guardando: aspetto ancora un po' (al massimo ~40 s).
+    const caricano = [...document.images].some(img => {
+      const r = img.getBoundingClientRect();
+      return !img.complete && r.width >= MIN_SHOWN && r.top < innerHeight && r.bottom > 0;
+    });
+    if (caricano && giri < 5) { stato('aspetto che le tavole finiscano di caricarsi…', 'lavoro'); cercaAncora(i, giri + 1); }
+    else stato('nessuna tavola trovata: se è testo, usa "Leggi novel"', 'errore');
+  }, ATTESE[i]);
+}
+
 function setOn(value) {
   if (on === value) return;
   on = value;
   if (on) {
     scan(); retranslateAll();
-    // Se tra qualche secondo non ho trovato tavole, lo dico: magari è una novel.
-    setTimeout(() => {
-      if (on && !document.querySelector('.mercurio-strato')) stato('nessuna tavola trovata: se è testo, usa "Leggi novel"', 'errore');
-    }, 4000);
+    cercaAncora(0);
   } else { queue.length = 0; redrawAll(); }
 }
 
